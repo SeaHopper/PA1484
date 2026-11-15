@@ -1,549 +1,357 @@
-"""PA1484 Group 22 - public transport departures on the LilyGO T4-S3."""
-
-import sys
+# PA1484 Group 22 - public transport departure board for the LilyGO T4-S3.
+#
+# The app has four screens placed side by side. The user swipes between them:
+#   1. Start       - project name, version, group number and team members
+#   2. Departures  - live departures for the chosen stop (updates every 60 s)
+#   3. Journey     - top 5 journeys between two stops, with change points
+#   4. Settings    - stop, transport type, theme, save/reset, Wi-Fi status
 import time
 
 import lvgl as lv
 import network
 
 from board_lvgl import start_board
-from debug_log import log
-from departures import parse_departures
-from demo_departures import get_demo_departures
-from network_job import NetworkJob
-from settings import TRANSPORT_TYPES, load_settings, save_settings
-from trafiklab_api import TrafiklabAPI
+from demo_departures import DEMO_DEPARTURES
+from departures import filter_departures, parse_departures
+from journeys import parse_journeys
+from secrets import WIFI_PASSWORD, WIFI_SSID
+from settings import load_settings, save_settings
+from trafiklab_api import fetch_departures, fetch_journeys, load_stops
 from ui_fonts import load_fonts
-from secrets import WIFI_SSID, WIFI_PASSWORD
-try:
-    from secrets import TRAFIKLAB_API_KEY
-except ImportError:
-    TRAFIKLAB_API_KEY = ""
+
+VERSION = "Version 1.0"
+REFRESH_MS = 60_000  # how often live departures are fetched (60 seconds)
+
+# The names shown in the dropdown, and the names Trafiklab uses for them.
+TRANSPORT_TYPES = ["All", "Bus", "Train", "Ferry"]
+API_MODES = {"All": "ALL", "Bus": "BUS", "Train": "TRAIN", "Ferry": "BOAT"}
+
+TEAL = lv.color_hex(0x166B70)  # main colour for buttons and highlights
 
 
-class Application:
-    # This firmware's animation arguments are plain 0/1 (no lv.ANIM constants).
-    ANIMATION_OFF = 0
-    ANIMATION_ON = 1
-    REFRESH_MS = 60_000
-    HEADER_HEIGHT = 50   # height of the fixed "Time / Line / ..." heading row
-    API_MODES = {"All": "ALL", "Bus": "BUS", "Train": "TRAIN", "Ferry": "BOAT"}
-    TEAM = (
-        ("Mio Kimondo Öberg", "Lobke Scholten"),
-        ("Muhammad Ghali Alshallet", "Sidra Sharaf"),
-        ("David Åkesson", "Hadi Abd Alaal"),
-    )
-
+class App:
     def __init__(self):
-        self.display, self.touch, self.handler = start_board()
-        self.font_driver, self.font20, self.font28 = load_fonts()
-        lv.screen_active().set_style_text_font(self.font20, 0)
-        self.current_settings, warning = load_settings()
-        self.api = TrafiklabAPI(TRAFIKLAB_API_KEY)
-        self.network_job = NetworkJob()
-        self.live_rows = None        # parsed live departures for live_stop_id
-        self.live_stop_id = None
-        self.live_time = ""
-        self.pending_refresh = False
-        self.next_refresh = time.ticks_ms()
-        self.found_stops = []
-        self.startup_pending = True
-        self.create_ui()
-        self.settings_message.set_text(warning)
-        # Open Departures after three seconds unless the user navigates first.
-        self.tileview.add_event_cb(self.on_navigation, lv.EVENT.VALUE_CHANGED, None)
-        self.startup_timer = lv.timer_create(self.on_startup_timeout, 3000, None)
-        self.startup_timer.set_repeat_count(1)
-        self.network_job.start(("wifi", ""), self.connect_wifi)
-        self.poll_timer = lv.timer_create(self.poll_network, 200, None)
-        log("application ready")
+        # Start the screen and touch panel (ready-made code from the course).
+        self.board = start_board()
+        # Load our fonts, which include the Swedish letters å, ä and ö.
+        self.fonts = load_fonts()
+        self.font20 = self.fonts[1]
+        self.font28 = self.fonts[2]
 
-    # ---------- widget helpers ----------
+        self.stops = load_stops()          # our 27 Karlskrona stops
+        self.settings = load_settings()    # saved defaults, or factory defaults
+        self.departures = []               # the latest live departures
+        self.live = False                  # True = showing live data, False = demo
+        self.was_connected = False         # Wi-Fi state at the last check
+        self.last_update = time.ticks_ms() # when departures were last fetched
 
-    def label(self, parent, text, x, y, width=540, size=20, muted=False):
+        # Turn on Wi-Fi. It connects in the background while the app starts.
+        self.wifi = network.WLAN(network.STA_IF)
+        self.wifi.active(True)
+        self.connect_wifi()
+
+        # A tileview holds the four screens side by side.
+        self.tiles = lv.tileview(lv.screen_active())
+        self.start_screen(self.tiles.add_tile(0, 0, lv.DIR.NONE))
+        self.departures_screen(self.tiles.add_tile(1, 0, lv.DIR.NONE))
+        self.journey_screen(self.tiles.add_tile(2, 0, lv.DIR.NONE))
+        self.settings_screen(self.tiles.add_tile(3, 0, lv.DIR.NONE))
+        self.screen_number = 0  # which screen is showing (0 = start)
+
+        # The screens do not slide with the finger: sliding redraws the whole
+        # display many times and is slow on this board. Instead, a swipe
+        # switches to the next screen at once (see on_swipe below).
+        self.tiles.remove_flag(lv.obj.FLAG.SCROLLABLE)
+        lv.screen_active().add_event_cb(self.on_swipe, lv.EVENT.GESTURE, None)
+
+        self.apply_theme()
+        self.show_settings_on_dropdowns()
+        self.show_departures()
+
+        # After 3 seconds, move from the start screen to the departures.
+        timer = lv.timer_create(self.go_to_departures, 3000, None)
+        timer.set_repeat_count(1)  # run only once
+        # Every second, check Wi-Fi and whether it is time to update.
+        lv.timer_create(self.on_timer, 1000, None)
+
+    # ---------- Small helpers that create widgets ----------
+
+    # Creates a text label at position (x, y). big=True uses the large font.
+    def label(self, parent, text, x, y, big=False):
         label = lv.label(parent)
         label.set_text(text)
-        label.set_width(width)
-        label.set_style_text_font(self.font28 if size == 28 else self.font20, 0)
         label.set_pos(x, y)
-        if muted:
-            self.muted_labels.append(label)
+        if big:
+            label.set_style_text_font(self.font28, 0)
         return label
 
+    # Creates a button that calls `callback` when it is tapped.
     def button(self, parent, text, x, y, width, callback):
         button = lv.button(parent)
         button.set_size(width, 44)
         button.set_pos(x, y)
-        button.set_style_shadow_width(0, 0)
-        button.set_style_border_width(0, 0)
-        button.set_style_radius(6, 0)
-        label = lv.label(button)
-        label.set_text(text)
-        label.set_style_text_font(self.font20, 0)
-        label.center()
+        button.set_style_shadow_width(0, 0)  # shadows make the screen slower to draw
+        lv.label(button).set_text(text)
+        button.get_child(0).center()
         button.add_event_cb(callback, lv.EVENT.CLICKED, None)
-        self.buttons.append(button)
-        return button
 
-    def dropdown(self, parent, x, y, width):
+    # Creates a dropdown list. If `callback` is given, it is called
+    # whenever the user picks a new option.
+    def dropdown(self, parent, options, x, y, width, callback):
         dropdown = lv.dropdown(parent)
+        dropdown.set_options("\n".join(options))  # LVGL wants one option per line
         dropdown.set_size(width, 44)
         dropdown.set_pos(x, y)
-        dropdown.set_style_text_font(self.font20, 0)
-        dropdown.get_list().set_style_text_font(self.font20, 0)
-        self.themed.extend(((dropdown, lv.PART.MAIN), (dropdown.get_list(), lv.PART.MAIN)))
+        dropdown.get_list().set_style_text_font(self.font20, 0)  # å, ä, ö in the list
+        if callback:
+            dropdown.add_event_cb(callback, lv.EVENT.VALUE_CHANGED, None)
         return dropdown
 
-    def table(self, parent, y, height):
-        """A four-column departures-style table."""
+    # Creates a table with the given column widths. Each row is one
+    # departure or journey. The table scrolls up and down.
+    def table(self, parent, y, height, column_widths):
         table = lv.table(parent)
-        table.set_column_count(4)
-        for column, width in enumerate((80, 60, 240, 160)):
-            table.set_column_width(column, width)
         table.set_pos(8, y)
-        table.set_height(height)
-        table.set_style_text_font(self.font20, 0)
-        table.set_style_text_font(self.font20, lv.PART.ITEMS)
-        table.set_style_pad_top(12, lv.PART.ITEMS)
-        table.set_style_pad_bottom(12, lv.PART.ITEMS)
-        table.set_style_pad_left(8, lv.PART.ITEMS)
-        table.set_style_pad_right(8, lv.PART.ITEMS)
-        table.set_style_border_width(1, 0)
-        table.set_style_radius(0, 0)
-        table.set_style_shadow_width(0, 0)
-        table.add_flag(lv.obj.FLAG.SCROLL_CHAIN_HOR)
-        self.themed.extend(((table, lv.PART.MAIN), (table, lv.PART.ITEMS)))
+        table.set_size(584, height)
+        for column in range(len(column_widths)):
+            table.set_column_width(column, column_widths[column])
         return table
 
-    # ---------- screens ----------
+    # Puts rows of text into a table. `rows` is a list of lists of strings.
+    def fill_table(self, table, rows, column_count):
+        table.set_row_count(len(rows) or 1)  # a table must have at least one row
+        for column in range(column_count):
+            table.set_cell_value(0, column, "")  # clear the first row if empty
+        for row in range(len(rows)):
+            for column in range(column_count):
+                table.set_cell_value(row, column, rows[row][column])
 
-    def create_ui(self):
-        self.buttons = []
-        self.muted_labels = []
-        self.themed = []   # (widget, part) pairs that follow the theme colors
-        self.tileview = lv.tileview(lv.screen_active())
-        self.tileview.set_size(600, 450)
-        self.tileview.set_scrollbar_mode(lv.SCROLLBAR_MODE.OFF)
-        self.tileview.set_style_anim_duration(90, 0)  # long animations are slow here
-        self.tileview.remove_flag(lv.obj.FLAG.SCROLL_ELASTIC)
-        self.tile_start = self.tileview.add_tile(0, 0, lv.DIR.RIGHT)
-        self.tile_departures = self.tileview.add_tile(1, 0, lv.DIR.LEFT | lv.DIR.RIGHT)
-        self.tile_settings = self.tileview.add_tile(2, 0, lv.DIR.LEFT)
-        self.tiles = (self.tile_start, self.tile_departures, self.tile_settings)
-        for tile in self.tiles:
-            tile.set_style_pad_all(12, 0)
-            tile.remove_flag(lv.obj.FLAG.SCROLLABLE)
-            tile.add_flag(lv.obj.FLAG.SCROLL_CHAIN_HOR)
-        self.create_start_screen(self.tile_start)
-        self.create_departures_screen(self.tile_departures)
-        self.create_settings_screen(self.tile_settings)
-        self.create_stop_search()
-        self.sync_controls()
-        self.apply_theme()
-        self.refresh_departures()
+    # ---------- Screen 1: Start ----------
 
-    def create_start_screen(self, tile):
-        self.label(tile, "PA1484 / GROUP 22", 20, 14, width=390, muted=True)
-        self.button(tile, "Settings", 432, 4, 124, self.show_settings)
-        self.label(tile, "Public Transport Information\nand Interaction on ESP32",
-                   20, 76, width=536, size=28)
-        self.divider = lv.obj(tile)
-        self.divider.set_size(536, 1)
-        self.divider.set_pos(20, 172)
-        self.divider.set_style_border_width(0, 0)
-        self.divider.set_style_radius(0, 0)
-        self.divider.set_style_bg_opa(lv.OPA.COVER, 0)
-        self.label(tile, "THE TEAM", 20, 192, muted=True)
-        for row, (left, right) in enumerate(self.TEAM):
-            self.label(tile, left, 20, 234 + row * 40, width=272)
-            self.label(tile, right, 308, 234 + row * 40, width=248)
-        self.label(tile, "Version 0.1", 20, 388, width=220, muted=True)
-        self.button(tile, "Departures", 386, 376, 170, self.show_departures)
+    def start_screen(self, tile):
+        self.label(tile, "PA1484 / Group 22", 30, 20)
+        self.label(tile, "Public Transport Information\nand Interaction on ESP32", 30, 70, big=True)
+        self.label(tile, "Mio Kimondo Öberg\nMuhammad Ghali Alshallet\nDavid Åkesson", 30, 200)
+        self.label(tile, "Lobke Scholten\nSidra Sharaf\nHadi Abd Alaal", 320, 200)
+        self.label(tile, VERSION, 30, 380)
+        self.label(tile, "Swipe left  >", 430, 380)
 
-    def create_departures_screen(self, tile):
-        self.label(tile, "Departures", 8, 0, width=170, size=28)
-        self.button(tile, "Find stop", 188, 0, 120, self.open_stop_search)
-        self.button(tile, "Refresh", 316, 0, 100, self.manual_refresh)
-        self.button(tile, "Settings", 424, 0, 132, self.show_settings)
-        self.departure_source = self.label(tile, "", 8, 58)
-        # The column headings are a separate one-row table, so they stay in
-        # place while only the departure rows below them scroll.
-        header = self.table(tile, 108, self.HEADER_HEIGHT)
-        header.set_row_count(1)
-        for column, heading in enumerate(("Time", "Line", "Destination", "Status")):
-            header.set_cell_value(0, column, heading)
-        header.remove_flag(lv.obj.FLAG.SCROLLABLE)
-        table = self.departure_table = self.table(
-            tile, 108 + self.HEADER_HEIGHT, 222 - self.HEADER_HEIGHT)
-        table.set_scroll_dir(lv.DIR.VER)
-        table.set_scrollbar_mode(lv.SCROLLBAR_MODE.AUTO)
-        self.departure_note = self.label(tile, "", 8, 338)
-        self.label(tile, "Data from Trafiklab.se - CC BY 4.0", 8, 398, muted=True)
+    # ---------- Screen 2: Departures ----------
 
-    def create_settings_screen(self, tile):
-        self.label(tile, "Settings", 8, 0, size=28)
-        # The stop is chosen with Find stop on the Departures screen.
-        self.selected_stop_label = self.label(tile, "", 8, 50, width=540)
-        self.label(tile, "Transport type", 8, 110)
-        self.transport_dropdown = self.dropdown(tile, 8, 138, 260)
-        self.transport_dropdown.set_options("\n".join(TRANSPORT_TYPES))
-        self.transport_dropdown.add_event_cb(self.on_selection, lv.EVENT.VALUE_CHANGED, None)
-        self.button(tile, "Light / dark", 290, 138, 248, self.on_theme)
-        self.mode_button = self.button(tile, "", 8, 196, 250, self.on_mode)
-        self.button(tile, "Save defaults", 280, 196, 258, self.on_save)
-        self.button(tile, "Reset to saved", 8, 254, 250, self.on_reset)
-        self.button(tile, "Departures", 280, 254, 258, self.show_departures)
-        self.settings_message = self.label(tile, "", 8, 306)
-        self.label(tile, "Data from Trafiklab.se - CC BY 4.0\n"
-                   "creativecommons.org/licenses/by/4.0/\n"
-                   "Departure data filtered and formatted", 8, 360, muted=True)
+    def departures_screen(self, tile):
+        self.label(tile, "Departures", 16, 12, big=True)
+        self.button(tile, "Refresh", 440, 8, 140, self.on_refresh)
+        self.source_label = self.label(tile, "", 16, 62)  # "LIVE - stop" or "DEMO"
 
-    def create_stop_search(self):
-        panel = self.search_panel = lv.obj(lv.screen_active())
-        panel.set_size(600, 450)
-        panel.set_pos(0, 0)
-        panel.set_style_bg_opa(lv.OPA.COVER, 0)
-        panel.set_style_text_font(self.font20, 0)
-        self.search_text = lv.textarea(panel)
-        self.search_text.set_one_line(True)
-        self.search_text.set_style_text_font(self.font20, 0)
-        self.search_text.set_max_length(60)
-        self.search_text.set_size(330, 42)
-        self.search_text.set_pos(0, 0)
-        self.search_text.set_placeholder_text("Stop name, at least 3 letters")
-        self.button(panel, "Search", 340, 0, 100, self.search_stops)
-        self.button(panel, "Close", 450, 0, 105, self.close_stop_search)
-        self.search_results = self.dropdown(panel, 0, 56, 550)
-        self.search_results.set_options("Search for a stop first")
-        self.button(panel, "Use selected stop", 0, 106, 260, self.choose_stop)
-        self.search_info = self.label(panel, "", 0, 154)
-        self.create_keyboard(panel)
-        panel.remove_flag(lv.obj.FLAG.SCROLLABLE)
-        self.themed.extend(((panel, lv.PART.MAIN), (self.search_text, lv.PART.MAIN),
-                            (self.search_keyboard, lv.PART.MAIN)))
-        panel.add_flag(lv.obj.FLAG.HIDDEN)
+        # The column headings are labels, so they stay in place
+        # while the table below them scrolls.
+        self.label(tile, "Time", 24, 100)
+        self.label(tile, "Line", 104, 100)
+        self.label(tile, "Destination", 174, 100)
+        self.label(tile, "Status", 404, 100)
+        self.departure_table = self.table(tile, 128, 250, [80, 70, 230, 190])
 
-    # ---------- Swedish on-screen keyboard ----------
-    # A plain button grid, not lv.keyboard: this firmware's lv.keyboard keeps
-    # its inactive layouts where the garbage collector cannot see them, so
-    # switching to upper case read freed memory and rebooted the board.
-    # A button grid owns the layout it shows, so that cannot happen here.
+        self.note_label = self.label(tile, "", 16, 388)
+        self.label(tile, "Data: Trafiklab.se, CC BY 4.0", 16, 416)  # required attribution
 
-    def create_keyboard(self, panel):
-        keyboard = self.search_keyboard = lv.buttonmatrix(panel)
-        keyboard.set_size(568, 220)
-        keyboard.align(lv.ALIGN.BOTTOM_MID, 0, 0)
-        keyboard.set_style_text_font(self.font20, lv.PART.ITEMS)
-        keyboard.set_style_pad_all(4, 0)
-        keyboard.set_style_pad_gap(4, 0)
-        keyboard.add_event_cb(self.on_key, lv.EVENT.VALUE_CHANGED, None)
-        self.upper_case = False
-        self.show_keyboard_layout()
+    # ---------- Screen 3: Journey ----------
 
-    def show_keyboard_layout(self):
-        S = lv.SYMBOL
-        ctrl = lv.buttonmatrix.CTRL
-        special = ctrl.CHECKED          # highlighted look
-        once = special | ctrl.NO_REPEAT  # pressed once, no auto-repeat
-        rows = ["1234567890", "qwertyuiopå", "asdfghjklöä", "zxcvbnm"]
-        if self.upper_case:
-            rows = [row.upper() for row in rows]
-        shift = "abc" if self.upper_case else "ABC"
-        layout = (list(rows[0]) + [S.BACKSPACE, "\n"]
-                  + list(rows[1]) + ["\n"]
-                  + list(rows[2]) + ["\n"]
-                  + [shift] + list(rows[3]) + ["-", ".", "\n"]
-                  + [S.CLOSE, S.LEFT, " ", S.RIGHT, S.OK, ""])
-        widths = ([4] * 10 + [special | 6]
-                  + [4] * 11
-                  + [4] * 11
-                  + [once | 6] + [4] * 9
-                  + [once | 3, special | 3, 10, special | 3, once | 4])
-        self.keyboard_layout = layout   # keep a reference while shown
-        self.search_keyboard.set_map(layout)
-        self.search_keyboard.set_ctrl_map(widths)
+    def journey_screen(self, tile):
+        self.label(tile, "Journey", 16, 12, big=True)
+        self.button(tile, "Search", 440, 8, 140, self.on_journey_search)
 
-    def on_key(self, _event):
-        keyboard = self.search_keyboard
-        key = keyboard.get_button_text(keyboard.get_selected_button())
-        if not key:
+        names = [stop["name"] for stop in self.stops]
+        self.label(tile, "From", 16, 60)
+        self.from_dropdown = self.dropdown(tile, names, 70, 54, 220, None)
+        self.label(tile, "To", 306, 60)
+        self.to_dropdown = self.dropdown(tile, names, 340, 54, 240, None)
+        # Start with a common trip: Centralstation -> Campus Gräsvik
+        # (positions 8 and 7 in stops.json).
+        self.from_dropdown.set_selected(8)
+        self.to_dropdown.set_selected(7)
+
+        self.label(tile, "Depart", 24, 110)
+        self.label(tile, "Change at (departs)", 124, 110)
+        self.label(tile, "Arrive", 484, 110)
+        self.journey_table = self.table(tile, 138, 240, [100, 360, 100])
+
+        self.journey_note = self.label(tile, "Choose two stops and press Search", 16, 388)
+        self.label(tile, "Data: Trafiklab.se (ResRobot), CC BY 4.0", 16, 416)
+
+    # Called when the Search button is tapped: finds the top 5 journeys.
+    def on_journey_search(self, event):
+        from_stop = self.stops[self.from_dropdown.get_selected()]
+        to_stop = self.stops[self.to_dropdown.get_selected()]
+        if from_stop == to_stop:
+            self.journey_note.set_text("Choose two different stops")
             return
-        S = lv.SYMBOL
-        text = self.search_text
-        if key in ("ABC", "abc"):
-            self.upper_case = not self.upper_case
-            self.show_keyboard_layout()
-        elif key == S.BACKSPACE:
-            text.delete_char()
-        elif key == S.LEFT:
-            text.cursor_left()
-        elif key == S.RIGHT:
-            text.cursor_right()
-        elif key == S.OK:
-            self.search_stops(None)
-        elif key == S.CLOSE:
-            self.close_stop_search(None)
-        else:
-            text.add_text(key)
+        if not self.wifi.isconnected():
+            self.journey_note.set_text("No Wi-Fi, cannot search")
+            return
 
-    # ---------- settings ----------
-
-    def sync_controls(self):
-        """Show the current settings on the controls."""
-        settings = self.current_settings
-        self.selected_stop_label.set_text(settings["stop_name"])
-        self.transport_dropdown.set_selected(TRANSPORT_TYPES.index(settings["transport_type"]))
-        self.mode_button.get_child(0).set_text(
-            "Use Demo" if settings["live_mode"] else "Use Live")
-
-    def apply_theme(self):
-        dark = self.current_settings["dark_mode"]
-        background = lv.color_hex(0x111820 if dark else 0xF7F9FC)
-        foreground = lv.color_hex(0xF0F4F8 if dark else 0x182534)
-        muted = lv.color_hex(0xA5B4C4 if dark else 0x56677A)
-        accent = lv.color_hex(0x166B70 if dark else 0x126469)
-        edge = lv.color_hex(0x344250 if dark else 0xD5DFE8)
-        for tile in self.tiles:
-            tile.set_style_bg_opa(lv.OPA.COVER, 0)
-            tile.set_style_bg_color(background, 0)
-            tile.set_style_text_color(foreground, 0)
-        for widget, part in self.themed:
-            widget.set_style_bg_color(background, part)
-            widget.set_style_text_color(foreground, part)
-            widget.set_style_border_color(edge, part)
-        for button in self.buttons:
-            button.set_style_bg_color(accent, 0)
-            button.set_style_bg_opa(lv.OPA.COVER, 0)
-            button.set_style_text_color(lv.color_hex(0xFFFFFF), 0)
-        for label in self.muted_labels:
-            label.set_style_text_color(muted, 0)
-        self.divider.set_style_bg_color(edge, 0)
-
-    def on_selection(self, _event):
-        self.current_settings["transport_type"] = TRANSPORT_TYPES[
-            self.transport_dropdown.get_selected()]
-        self.settings_message.set_text("Applied. Save to keep after restart.")
-        self.refresh_departures()
-
-    def on_theme(self, _event):
-        self.current_settings["dark_mode"] = not self.current_settings["dark_mode"]
-        self.apply_theme()
-        self.settings_message.set_text("Theme applied. Save to keep after restart.")
-
-    def on_mode(self, _event):
-        self.current_settings["live_mode"] = not self.current_settings["live_mode"]
-        self.sync_controls()
-        self.reload_live()
-
-    def on_save(self, _event):
+        self.journey_note.set_text("Searching...")
+        lv.refr_now(None)  # draw the text now, before the screen pauses for the request
         try:
-            save_settings(self.current_settings)
-        except (OSError, ValueError):
-            self.settings_message.set_text("Save failed. Please try again.")
-            return
-        self.settings_message.set_text("Defaults saved.")
+            journeys = parse_journeys(fetch_journeys(from_stop["id"], to_stop["id"]))
+            self.journey_note.set_text(str(len(journeys)) + " journeys found")
+        except Exception as error:
+            journeys = []
+            self.journey_note.set_text("Search failed: " + str(error))
+
+        rows = [[j["depart"], j["changes"], j["arrive"]] for j in journeys]
+        self.fill_table(self.journey_table, rows, 3)
+
+    # ---------- Screen 4: Settings ----------
+
+    def settings_screen(self, tile):
+        self.label(tile, "Settings", 16, 12, big=True)
+
+        self.label(tile, "Stop", 16, 60)
+        names = [stop["name"] for stop in self.stops]
+        self.stop_dropdown = self.dropdown(tile, names, 16, 88, 340, self.on_stop)
+
+        self.label(tile, "Transport type", 372, 60)
+        self.type_dropdown = self.dropdown(tile, TRANSPORT_TYPES, 372, 88, 210, self.on_type)
+
+        self.button(tile, "Save defaults", 16, 150, 180, self.on_save)
+        self.button(tile, "Reset to saved", 208, 150, 180, self.on_reset)
+        self.button(tile, "Light / dark", 400, 150, 182, self.on_theme)
+
+        self.message_label = self.label(tile, "", 16, 214)  # feedback after a tap
+        self.wifi_label = self.label(tile, "", 16, 260)     # Wi-Fi status
+        self.data_label = self.label(tile, "", 16, 290)     # live data status
+        self.label(tile, "Data from Trafiklab.se, CC BY 4.0\n"
+                   "creativecommons.org/licenses/by/4.0/", 16, 360)
+
+    # Makes the dropdowns show the stop and transport type in self.settings.
+    def show_settings_on_dropdowns(self):
+        for index in range(len(self.stops)):
+            if self.stops[index]["id"] == self.settings["stop_id"]:
+                self.stop_dropdown.set_selected(index)
+        self.type_dropdown.set_selected(TRANSPORT_TYPES.index(self.settings["transport_type"]))
+
+    # A new stop was picked: remember it and fetch its departures.
+    def on_stop(self, event):
+        stop = self.stops[self.stop_dropdown.get_selected()]
+        self.settings["stop_id"] = stop["id"]
+        self.settings["stop_name"] = stop["name"]
+        self.message_label.set_text("Stop changed (press Save to keep it)")
+        self.update_departures()
+
+    # A new transport type was picked. The filter runs on the departures
+    # we already have, so nothing new needs to be fetched.
+    def on_type(self, event):
+        self.settings["transport_type"] = TRANSPORT_TYPES[self.type_dropdown.get_selected()]
+        self.message_label.set_text("Filter changed (press Save to keep it)")
         self.show_departures()
 
-    def on_reset(self, _event):
-        """Reload the last saved settings."""
-        self.current_settings, warning = load_settings()
-        self.sync_controls()
+    # Switches between dark and light theme.
+    def on_theme(self, event):
+        self.settings["dark_mode"] = not self.settings["dark_mode"]
         self.apply_theme()
-        self.settings_message.set_text(warning or "Restored saved defaults.")
-        self.reload_live()
+        self.message_label.set_text("Theme changed (press Save to keep it)")
 
-    def reload_live(self):
-        """Forget cached live rows and fetch new ones if live mode is on."""
-        self.live_rows = None
-        self.pending_refresh = self.current_settings["live_mode"]
-        self.refresh_departures()
+    # Saves the current settings so they are loaded after a restart.
+    def on_save(self, event):
+        save_settings(self.settings)
+        self.message_label.set_text("Saved! These settings are used after restart.")
 
-    # ---------- departures table ----------
+    # Throws away unsaved changes and goes back to the last saved settings.
+    def on_reset(self, event):
+        self.settings = load_settings()
+        self.show_settings_on_dropdowns()
+        self.apply_theme()
+        self.message_label.set_text("Back to the saved settings.")
+        self.update_departures()
 
-    def refresh_departures(self):
-        """Show live rows (if loaded) or the clearly labelled demo rows."""
-        settings = self.current_settings
-        mode = settings["transport_type"]
-        if not settings["live_mode"]:
-            self.departure_source.set_text("DEMO - fictional services, all demo stops")
-            self.draw_rows([{"time": r[0], "line": r[1], "destination": r[2], "status": r[3]}
-                            for r in get_demo_departures(mode)])
-            self.departure_note.set_text("Demo data is not a real timetable")
-            return
-        self.departure_source.set_text("LIVE - " + settings["stop_name"])
-        if self.live_rows is None or self.live_stop_id != settings["stop_id"]:
-            self.draw_rows([])
-            self.departure_note.set_text("Waiting for live data")
-            return
-        api_mode = self.API_MODES[mode]
-        rows = [row for row in self.live_rows
-                if api_mode == "ALL" or row["transport_mode"] == api_mode][:20]
-        self.draw_rows(rows)
-        self.departure_note.set_text("Updated: " + self.live_time if rows
-                                     else "No departures match this filter")
+    # Uses LVGL's built-in theme, which colours every button, list and
+    # text for us, in either dark or light mode.
+    def apply_theme(self):
+        display = lv.display_get_default()
+        theme = lv.theme_default_init(display, TEAL, TEAL, self.settings["dark_mode"], self.font20)
+        display.set_theme(theme)
 
-    def draw_rows(self, rows):
-        keys = ("time", "line", "destination", "status")
-        table_rows = tuple(tuple(str(row[key]) for key in keys) for row in rows)
-        if table_rows == getattr(self, "last_table_rows", None):
-            return  # unchanged: avoid a redraw and keep the scroll position
-        table = self.departure_table
-        # Keep at least one (blank) row so an empty table is still valid.
-        table.set_row_count(max(1, len(table_rows)))
-        for column in range(4):
-            table.set_cell_value(0, column, "")
-        for row_number, departure in enumerate(table_rows):
-            for column, value in enumerate(departure):
-                table.set_cell_value(row_number, column, value)
-        table.scroll_to_y(0, self.ANIMATION_OFF)
-        self.last_table_rows = table_rows
+    # ---------- Wi-Fi and departures ----------
 
-    def manual_refresh(self, _event):
-        if self.current_settings["live_mode"]:
-            self.pending_refresh = True
-        else:
-            self.refresh_departures()
-
-    # ---------- stop search ----------
-
-    def open_stop_search(self, _event):
-        self.startup_pending = False
-        self.search_panel.remove_flag(lv.obj.FLAG.HIDDEN)
-        self.search_text.add_state(lv.STATE.FOCUSED)  # show the text cursor
-        self.search_info.set_text("Search by name, e.g. Campus or Karlskrona")
-
-    def close_stop_search(self, _event):
-        self.search_panel.add_flag(lv.obj.FLAG.HIDDEN)
-
-    def search_stops(self, _event):
-        query = self.search_text.get_text().strip()
-        if len(query) < 3:
-            self.search_info.set_text("Enter at least 3 letters")
-        elif self.network_job.start(("search", query), self.load_stop_search, query):
-            self.found_stops = []
-            self.search_results.set_options("Searching...")
-            self.search_info.set_text("Searching Trafiklab...")
-        else:
-            self.search_info.set_text("Another request is running. Try again shortly.")
-
-    def choose_stop(self, _event):
-        selected = self.search_results.get_selected()
-        if not 0 <= selected < len(self.found_stops):
-            self.search_info.set_text("Search and select a stop first")
-            return
-        stop = self.found_stops[selected]
-        self.current_settings.update(stop_id=stop["id"], stop_name=stop["name"], live_mode=True)
-        self.sync_controls()
-        self.reload_live()
-        self.close_stop_search(None)
-        self.settings_message.set_text("Stop selected. Save to keep after restart.")
-
-    # ---------- background network work ----------
-
-    def poll_network(self, _timer):
-        """UI timer: apply finished requests and start scheduled refreshes.
-
-        The worker thread never touches LVGL; all widget updates happen here.
-        """
-        result = self.network_job.take_result()
-        if result is not None:
-            (action, value), data, error = result
-            if action == "wifi":
-                self.on_wifi_result(data, error)
-            elif action == "search":
-                self.on_search_result(data, error)
-            elif action == "departures":
-                self.on_departures_result(value, data, error)
-        now = time.ticks_ms()
-        if self.current_settings["live_mode"] and (
-                self.pending_refresh or time.ticks_diff(now, self.next_refresh) >= 0):
-            stop_id = self.current_settings["stop_id"]
-            if self.network_job.start(("departures", stop_id), self.load_live_departures, stop_id):
-                self.pending_refresh = False
-                self.next_refresh = time.ticks_add(now, self.REFRESH_MS)
-                self.departure_note.set_text("Updating...")
-
-    def on_wifi_result(self, connected, error):
-        self.settings_message.set_text(
-            error or ("Wi-Fi connected" if connected else "Wi-Fi timeout. Check your hotspot."))
-        self.pending_refresh = self.current_settings["live_mode"]
-
-    def on_search_result(self, stops, error):
-        stops = stops or []
-        self.found_stops = stops[:20]
-        self.search_results.set_options("\n".join(
-            stop["name"] + " (" + stop["id"] + ")" for stop in self.found_stops) or "No results")
-        self.search_info.set_text(error or (
-            "More results: refine the name" if len(stops) > 20 else
-            "Select a result" if stops else "No matching stops"))
-
-    def on_departures_result(self, stop_id, data, error):
-        settings = self.current_settings
-        if stop_id != settings["stop_id"] or not settings["live_mode"]:
-            return  # late answer for a stop that is no longer selected
-        if error:
-            self.live_rows = None
-            self.refresh_departures()
-            self.departure_note.set_text(error)
-            return
-        self.live_rows, self.live_time = data
-        self.live_stop_id = stop_id
-        self.refresh_departures()
-
-    # These run in the worker thread: no LVGL calls allowed here.
-
-    @staticmethod
-    def connect_wifi():
-        """Connect to Wi-Fi, waiting up to 15 seconds."""
-        station = network.WLAN(network.STA_IF)
-        station.active(True)
-        if station.isconnected():
-            return True
+    # Asks the Wi-Fi chip to connect. It keeps trying in the background.
+    def connect_wifi(self):
         try:
-            station.connect(WIFI_SSID, WIFI_PASSWORD)
+            self.wifi.connect(WIFI_SSID, WIFI_PASSWORD)
         except OSError:
-            pass  # already connecting; just wait below
-        started = time.ticks_ms()
-        while (not station.isconnected() and
-               time.ticks_diff(time.ticks_ms(), started) < 15_000):
-            time.sleep_ms(250)
-        return station.isconnected()
+            pass  # it is already busy connecting, which is fine
 
-    def load_stop_search(self, query):
-        if not self.connect_wifi():
-            raise RuntimeError("Wi-Fi is not connected")
-        return self.api.search_stops(query)
+    # Runs every second. Fetches new departures when Wi-Fi has just
+    # connected or disconnected, or when 60 seconds have passed.
+    def on_timer(self, timer):
+        connected = self.wifi.isconnected()
+        wifi_changed = connected != self.was_connected
+        time_is_up = time.ticks_diff(time.ticks_ms(), self.last_update) >= REFRESH_MS
+        if wifi_changed or time_is_up:
+            self.was_connected = connected
+            self.update_departures()
 
-    def load_live_departures(self, stop_id):
-        """Fetch and parse in the worker, so the UI thread only gets small rows."""
-        if not self.connect_wifi():
-            raise RuntimeError("Wi-Fi is not connected")
-        data = self.api.fetch_departures(stop_id)
-        rows = parse_departures(data, "ALL", limit=60)
-        stamp = data.get("timestamp") or ""
-        return rows, stamp[11:19] or "unknown time"
+    # Fetches new departures from Trafiklab. Without Wi-Fi we show demo
+    # data instead. The screen pauses for about a second during the request.
+    def update_departures(self):
+        self.last_update = time.ticks_ms()
+        if self.wifi.isconnected():
+            self.wifi_label.set_text("Wi-Fi: connected")
+            try:
+                data = fetch_departures(self.settings["stop_id"])
+                self.departures = parse_departures(data)
+                updated = data.get("timestamp", "")[11:16]  # "2026-11-13T14:05:00" -> "14:05"
+                self.data_label.set_text("Live data: OK, updated " + updated)
+            except Exception:
+                self.departures = []
+                self.data_label.set_text("Live data: error, check the API key")
+            self.live = True
+        else:
+            self.wifi_label.set_text("Wi-Fi: not connected")
+            self.data_label.set_text("Live data: off, showing demo")
+            self.live = False
+            self.connect_wifi()  # try again, it may work next time
+        self.show_departures()
 
-    # ---------- navigation ----------
+    # Fills the departures table with up to 20 departures of the chosen type.
+    def show_departures(self):
+        mode = API_MODES[self.settings["transport_type"]]
+        if self.live:
+            self.source_label.set_text("LIVE - " + self.settings["stop_name"])
+            departures = filter_departures(self.departures, mode)[:20]
+            self.note_label.set_text("Updates every 60 seconds" if departures else "No departures")
+        else:
+            self.source_label.set_text("DEMO - no Wi-Fi, not real departures")
+            departures = filter_departures(DEMO_DEPARTURES, mode)
+            self.note_label.set_text("Waiting for Wi-Fi...")
 
-    def on_navigation(self, _event):
-        self.startup_pending = False
+        rows = [[d["time"], d["line"], d["destination"], d["status"]] for d in departures]
+        self.fill_table(self.departure_table, rows, 4)
 
-    def on_startup_timeout(self, _timer):
-        if self.startup_pending:
-            self.show_departures()
+    # Called when the Refresh button is tapped.
+    def on_refresh(self, event):
+        self.update_departures()
 
-    def show_settings(self, _event=None):
-        self.startup_pending = False
-        self.tileview.set_tile(self.tile_settings, self.ANIMATION_ON)
+    # ---------- Navigation ----------
 
-    def show_departures(self, _event=None):
-        self.startup_pending = False
-        self.tileview.set_tile(self.tile_departures, self.ANIMATION_ON)
+    # Shows screen number 0-3 straight away, without a slide animation.
+    def show_screen(self, number):
+        self.screen_number = number
+        self.tiles.set_tile_by_index(number, 0, 0)  # last 0 = no animation
+
+    # Called when the user swipes. Swipe left = next screen,
+    # swipe right = previous screen.
+    def on_swipe(self, event):
+        direction = lv.indev_active().get_gesture_dir()
+        if direction == lv.DIR.LEFT and self.screen_number < 3:
+            self.show_screen(self.screen_number + 1)
+        elif direction == lv.DIR.RIGHT and self.screen_number > 0:
+            self.show_screen(self.screen_number - 1)
+
+    # Called by the 3-second start timer. Only moves to the departures
+    # if the user is still on the start screen.
+    def go_to_departures(self, timer):
+        if self.screen_number == 0:
+            self.show_screen(1)
 
 
-try:
-    app = Application()
-except Exception as error:
-    log("FATAL: %r" % (error,))
-    sys.print_exception(error)
-    raise
+app = App()

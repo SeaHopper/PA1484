@@ -1,26 +1,22 @@
-"""Demo departures used by the departure screen."""
+# Made-up departures, shown when there is no Wi-Fi.
+# These are NOT real times; the screen says so when they are shown.
+# Each one has the same fields as a live departure from departures.py.
 
-from settings import TRANSPORT_TYPES
-
-# Sample data only; these are not real departure times.
-# Each row contains time, line, destination, status and transport type.
-DEMO_DEPARTURES = (
-    ("10:00", "1", "Campus Gräsvik", "Departed", "Bus"),
-    ("10:05", "2", "Karlskrona Centralstation", "On time", "Bus"),
-    ("10:10", "3", "Stortorget", "Delayed", "Bus"),
-    ("10:15", "4", "Bergåsa", "On time", "Train"),
-    ("10:20", "5", "Stumholmen", "Cancelled", "Ferry"),
-    ("10:25", "1", "Campus Gräsvik", "On time", "Bus"),
-    ("10:30", "2", "Karlskrona Centralstation", "Delayed", "Train"),
-    ("10:35", "5", "Stumholmen", "On time", "Ferry"),
-)
-
-
-def get_demo_departures(transport_type="All"):
-    """Return sample departures filtered by transport type."""
-    if transport_type not in TRANSPORT_TYPES:
-        raise ValueError("Unknown transport type")
-    return [
-        row for row in DEMO_DEPARTURES
-        if (transport_type == "All" or row[4] == transport_type)
-    ]
+DEMO_DEPARTURES = [
+    {"time": "10:00", "line": "1", "destination": "Campus Gräsvik",
+     "transport_mode": "BUS", "status": "I tid"},
+    {"time": "10:05", "line": "2", "destination": "Karlskrona Centralstation",
+     "transport_mode": "BUS", "status": "I tid"},
+    {"time": "10:10", "line": "3", "destination": "Lyckeby centrum",
+     "transport_mode": "BUS", "status": "4 min sen"},
+    {"time": "10:15", "line": "Kustpilen", "destination": "Bergåsa station",
+     "transport_mode": "TRAIN", "status": "Enligt tidtabell"},
+    {"time": "10:20", "line": "7", "destination": "Hasslö",
+     "transport_mode": "BOAT", "status": "Inställd"},
+    {"time": "10:25", "line": "1", "destination": "Campus Gräsvik",
+     "transport_mode": "BUS", "status": "I tid"},
+    {"time": "10:30", "line": "Öresundståg", "destination": "Karlskrona Centralstation",
+     "transport_mode": "TRAIN", "status": "2 min sen"},
+    {"time": "10:35", "line": "7", "destination": "Hasslö",
+     "transport_mode": "BOAT", "status": "I tid"},
+]

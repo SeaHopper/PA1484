@@ -1,82 +1,44 @@
-"""Trafiklab requests for the board and host tests."""
+# Talks to Trafiklab over the internet, and loads our list of stops.
+import json
 
-def quote(value):
-    # URL-koda även å, ä och ö utan urllib.
-    result = ""
-    for byte in str(value).encode("utf-8"):
-        if (65 <= byte <= 90 or 97 <= byte <= 122 or
-                48 <= byte <= 57 or byte in (45, 46, 95, 126)):
-            result += chr(byte)
-        else:
-            result += "%%%02X" % byte
-    return result
+import requests  # built into the board's firmware
+import secrets   # Wi-Fi and API keys, kept only on our own computers
+
+# Departures come from Trafiklab Realtime APIs, journeys from ResRobot.
+# The two services use different API keys.
+DEPARTURES_URL = "https://realtime-api.trafiklab.se/v1/departures/"
+JOURNEYS_URL = "https://api.resrobot.se/v2.1/trip?format=json&numF=5"  # numF=5: five journeys
 
 
-class TrafiklabAPI:
-    def __init__(self, api_key, get=None):
-        self.api_key = api_key
-        self.get = get
+# Loads the 27 stops in Karlskrona that we picked (name and Trafiklab ID).
+def load_stops():
+    with open("stops.json") as file:
+        return json.load(file)
 
-    def read_json(self, path):
-        if not self.api_key or self.api_key == "YOUR_API_KEY":
-            raise RuntimeError("Add TRAFIKLAB_API_KEY to secrets.py")
-        response = None
-        try:
-            get = self.get
-            if get is None:
-                try:
-                    import requests
-                except ImportError:
-                    try:
-                        import urequests as requests
-                    except ImportError:
-                        from vendor import requests
-                get = requests.get
-            url = "https://realtime-api.trafiklab.se/v1/" + path
-            response = get(url + "?key=" + quote(self.api_key), timeout=10)
-            if response.status_code != 200:
-                raise RuntimeError("Trafiklab HTTP %s" % response.status_code)
-            data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError("Invalid API response")
-            return data
-        except (OSError, ValueError):
-            # Skriv aldrig ut URL:en eller nyckeln i felmeddelanden.
-            raise RuntimeError("Could not read Trafiklab data")
-        finally:
-            if response is not None:
-                response.close()
 
-    def fetch_departures(self, stop_id):
-        stop_id = str(stop_id)
-        if not stop_id.isdigit():
-            raise ValueError("Invalid stop ID")
-        data = self.read_json("departures/" + stop_id)
-        if not isinstance(data.get("departures"), list):
-            raise ValueError("Missing departures in response")
-        return data
+# Downloads a web address and returns the answer as Python data (dicts and lists).
+def get_json(url):
+    try:
+        response = requests.get(url, timeout=10)  # give up after 10 seconds
+    except Exception:
+        # Do not show the original error: it can contain the URL with our API key.
+        raise RuntimeError("could not reach Trafiklab")
+    status = response.status_code
+    data = response.json() if status == 200 else None
+    response.close()  # free the connection, the board only has a few
+    if status != 200:
+        raise RuntimeError("Trafiklab error " + str(status))  # 401 means wrong API key
+    return data
 
-    def search_stops(self, query):
-        query = query.strip()
-        if len(query) < 3:
-            raise ValueError("Enter at least 3 letters")
-        data = self.read_json("stops/name/" + quote(query))
-        groups = data.get("stop_groups")
-        if not isinstance(groups, list):
-            raise ValueError("Invalid stop search response")
-        stops = []
-        seen = set()
-        for group in groups:
-            if not isinstance(group, dict):
-                continue
-            stop_id = str(group.get("id") or "")
-            name = group.get("name")
-            if not stop_id.isdigit() or not isinstance(name, str) or not name.strip():
-                continue
-            # LVGL separates dropdown options with newlines.
-            name = " ".join(name.split())
-            if stop_id in seen:
-                continue
-            stops.append({"id": stop_id, "name": name})
-            seen.add(stop_id)
-        return stops
+
+# Gets the next departures from one stop.
+def fetch_departures(stop_id):
+    return get_json(DEPARTURES_URL + stop_id + "?key=" + secrets.TRAFIKLAB_API_KEY)
+
+
+# Gets the next five journeys from one stop to another.
+def fetch_journeys(from_id, to_id):
+    key = getattr(secrets, "RESROBOT_API_KEY", "")  # "" if the key is missing
+    if not key:
+        raise RuntimeError("add RESROBOT_API_KEY to secrets.py")
+    return get_json(JOURNEYS_URL + "&originId=" + from_id + "&destId=" + to_id + "&accessId=" + key)

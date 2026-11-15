@@ -1,73 +1,78 @@
 # Public Transport Information and Interaction on ESP32
 
-PA1484, Group 22. Version 0.1, October 2026.
+PA1484, Group 22. Version 1.0, November 2026.
 
-We built a departure board for the LilyGO ESP32-T4-S3 using MicroPython and LVGL.
-You can search for any stop in Sweden, see live departures from Trafiklab, filter
-by transport type and save your choices so they are still there after a restart.
-There is also a demo mode with made-up departures.
+A departure board for the LilyGO ESP32-T4-S3, written in MicroPython with LVGL.
+It shows live departures from Trafiklab for 27 stops in Karlskrona that we
+selected ourselves.
 
-We have tested the code on a computer. Testing on the board with live data is
-still left to do (see TESTING.md).
+## Screens
+
+Swipe left/right between the four screens.
+
+- **Start** – project name, version, group number and members. Goes to
+  Departures after 3 seconds.
+- **Departures** – time, line, destination and status for the selected stop.
+  Updates automatically every 60 seconds; **Refresh** updates right away.
+  The heading row stays in place while the rows scroll.
+- **Journey** – pick a start stop and a destination stop, press **Search**,
+  and see the top 5 journeys: departure time, each stop where you change
+  (with the time the next bus/train leaves) and arrival time. Uses ResRobot.
+- **Settings** – choose the stop and the transport type (All, Bus, Train,
+  Ferry) from dropdowns, save them as defaults, reset to the saved defaults,
+  switch light/dark theme. Also shows the Wi-Fi status and the live data status.
+
+Status texts: `I tid`, `3 min sen` (how late), `2 min tidig`, `Inställd`,
+or `Enligt tidtabell` when Trafiklab has no realtime data for the trip.
+
+Without Wi-Fi the app shows **demo** departures, clearly marked as not real.
+As soon as Wi-Fi connects it switches to live data.
 
 ## Files
 
-- `main.py` – the app itself: the three screens, the search keyboard, the departure table and what happens when you press things.
-- `departures.py` – our parser. It picks out time, line, destination and status from the Trafiklab data, filters by transport type and sorts by time.
-- `trafiklab_api.py` – searches for stops and fetches departures. Stop names are URL-encoded so å, ä and ö work. The API key is not stored here.
-- `network_job.py` – runs the API requests in the background so the screen does not freeze while waiting. Results for an old stop are thrown away.
-- `settings.py` – saves and loads the selected stop, filter, theme and mode. It keeps a backup of the previous file in case a save is interrupted.
-- `demo_departures.py` – the made-up departures used in demo mode.
-- `departure_updates.py` – the refresh helper from our first version, retained for its tests.
-- `vendor/` – an HTTP library for MicroPython, with its license.
-- `upload_project.py` – builds and uploads the whole app to the board from a terminal (the VS Code Upload button does the same).
-- `device_check.py` – lists which modules the board has. Does not read secrets.
-- `tests/` – offline tests with small example responses from Trafiklab.
+| File | What it does |
+| --- | --- |
+| `main.py` | The app: the four screens, the buttons and dropdowns, the 60-second timer. |
+| `trafiklab_api.py` | Loads our stop list, fetches departures (Realtime API) and journeys (ResRobot). |
+| `departures.py` | Picks out time, line, destination, type and status, sorts by time, filters by type. |
+| `journeys.py` | Picks out departure time, change stops and arrival time for the top 5 journeys. |
+| `settings.py` | Saves and loads the default settings in `settings.json` on the board. |
+| `demo_departures.py` | Made-up departures shown when there is no Wi-Fi. |
+| `stops.json` | Our 27 selected Karlskrona stops (name and Trafiklab ID). |
+| `ui_fonts.py`, `fonts/` | Font with Swedish letters (å, ä, ö). |
+| `upload_project.py` | Builds and uploads the app from a terminal. |
+| `secrets.py` | Your Wi-Fi name, password and Trafiklab API key. Local only, never committed. |
 
-## Requirements
+Fetching departures happens directly in the timer, so the screen pauses for
+a moment while Trafiklab answers. We chose this because it keeps the code simple.
 
-| Requirement | How we solved it | Still to check on the board |
-| --- | --- | --- |
-| Start screen with title, version, group and members | Start tile in main.py | Readable, right timing |
-| Demo table with five destinations and four columns | demo_departures.py | Wrapping, scrolling, touch |
-| Swipe between screens and open Settings | Three tiles and Settings buttons | Swiping over the table |
-| Choose a stop | Search by name, save the stop ID and name | Search for different stops |
-| Choose transport type | All/Bus/Train/Ferry (Ferry = BOAT in the API) | Live results for each type |
-| Save defaults and keep them after restart | settings.py and Save defaults | Save, then power off and on |
-| Reset to saved defaults | Reloads the saved settings | Everything updates together |
-| Live data and refresh | API, parser, background job, update every 60 s | API key, network, memory |
-| Show where the data comes from | Footer and license address in Settings | Readable on screen |
-| Code standard and documentation | Four-space indentation, clear names, short comments | Review by the group |
-| Skeleton files unchanged | Checked against the original files on GitHub | See SKELETON_VERIFICATION.json |
-| Testing | 42 offline tests and a checklist in TESTING.md | Test on the board |
+## Setup
 
-Stop search covers all of Sweden, so Karlskrona stops can be found by name.
-If a live request fails, the app shows an error instead of switching to demo
-data. Departures that only follow the timetable are shown differently from
-realtime departures.
+Copy `secrets_example.py` to `secrets.py` and fill in:
+
+```python
+WIFI_SSID = "YOUR_WIFI_NAME"
+WIFI_PASSWORD = "YOUR_WIFI_PASSWORD"
+TRAFIKLAB_API_KEY = "YOUR_API_KEY"         # Trafiklab Realtime APIs (departures)
+RESROBOT_API_KEY = "YOUR_RESROBOT_API_KEY"  # ResRobot v2.1 (journey search)
+```
+
+The two keys are different. On trafiklab.se, add both "Trafiklab Realtime
+APIs" and "ResRobot v2.1" to your project to get them.
+
+The board only supports 2.4 GHz Wi-Fi, and not eduroam.
+
+Upload from the `Finished Project` folder (the board's port is found automatically):
+
+    py -3 project/upload_project.py
+
+If asked, hold **BOOT**, tap **RESET**, release **BOOT**. Uploading replaces
+the saved settings on the board, so save defaults again afterwards.
 
 ## Credits
-
-We worked on this project together as a group. We used AI during testing to
-help debug issues, identify their causes, and explore different ways to write
-parts of the code, such as screen refresh. We reviewed the results and are
-responsible for the finished project.
 
 Data from Trafiklab.se, CC BY 4.0. We filter and format the departure data.
 https://creativecommons.org/licenses/by/4.0/
 
-Trafiklab API documentation:
-https://www.trafiklab.se/api/our-apis/trafiklab-realtime-apis/stop-lookup/
-https://www.trafiklab.se/api/our-apis/trafiklab-realtime-apis/timetables/
-
-The firmware and skeleton keep their original license. See vendor/LICENSE.txt
-for the HTTP library's license.
-
-## Running the tests
-
-From the project root:
-
-    python -m unittest discover -s project/tests -v
-
-See ../INSTRUCTIONS.md for setup and upload. Put your Wi-Fi details and API key
-in a local `secrets.py` only. It is not committed to Git.
+The firmware and skeleton files keep their original license. HTTP requests
+use the `requests` module that is built into the board's firmware.
