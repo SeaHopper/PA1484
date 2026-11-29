@@ -3,7 +3,6 @@
   "unchanged_files": [
     ".gitignore",
     "LICENSE",
-    "README.md",
     "assets/screenshot.png",
     "boards/T-Display-AMOLED.json",
     "firmware/t4s3-lvgl-micropython.bin",
@@ -16,7 +15,6 @@
     "support/debug_log.py",
     "support/drivers/cst226.py",
     "support/drivers/rm690b0/_rm690b0_init.py",
-    "support/drivers/rm690b0/rm690b0.py",
-    "test.json"
+    "support/drivers/rm690b0/rm690b0.py"
   ]
 }

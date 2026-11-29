@@ -1,5 +1,4 @@
 # Made-up departures, shown when there is no Wi-Fi.
-# These are NOT real times; the screen says so when they are shown.
 # Each one has the same fields as a live departure from departures.py.
 
 DEMO_DEPARTURES = [

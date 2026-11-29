@@ -3,7 +3,7 @@ import json
 
 SETTINGS_FILE = "settings.json"
 
-# Used the first time, before anything has been saved.
+# Default settings used when saved values are unavailable.
 FACTORY_DEFAULTS = {
     "stop_id": "740000230",
     "stop_name": "Karlskrona Centralstation",
@@ -22,7 +22,7 @@ def load_settings():
         for key in FACTORY_DEFAULTS:
             if key in saved:
                 settings[key] = saved[key]
-    except (OSError, ValueError):  # OSError = no file, ValueError = broken file
+    except (OSError, ValueError):  # Missing, unreadable or invalid JSON file.
         pass
     return settings
 

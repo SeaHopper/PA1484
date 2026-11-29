@@ -1,8 +1,8 @@
-# Talks to Trafiklab over the internet, and loads our list of stops.
+# Use realtime departure time when available and not canceled.
+# Otherwise, use the scheduled departure time.
 import json
-
 import requests  # built into the board's firmware
-import secrets   # Wi-Fi and API keys, kept only on our own computers
+import secrets   # Wi-Fi credentials and API keys.
 
 # Departures come from Trafiklab Realtime APIs, journeys from ResRobot.
 # The two services use different API keys.
@@ -16,29 +16,30 @@ def load_stops():
         return json.load(file)
 
 
-# Downloads a web address and returns the answer as Python data (dicts and lists).
+# Sends an HTTP GET request and returns the parsed JSON response.
 def get_json(url):
     try:
-        response = requests.get(url, timeout=10)  # give up after 10 seconds
+        response = requests.get(url, timeout=10)
     except Exception:
-        # Do not show the original error: it can contain the URL with our API key.
+        # Do not show the original error because it may contain the API key.
         raise RuntimeError("could not reach Trafiklab")
-    status = response.status_code
-    data = response.json() if status == 200 else None
-    response.close()  # free the connection, the board only has a few
-    if status != 200:
-        raise RuntimeError("Trafiklab error " + str(status))  # 401 means wrong API key
-    return data
+
+    try:
+        status = response.status_code
+
+        if status != 200:
+            raise RuntimeError("Trafiklab error " + str(status))
+
+        return response.json()
+    finally:
+        response.close()
 
 
-# Gets the next departures from one stop.
+# Fetches upcoming departures for the selected stop.
 def fetch_departures(stop_id):
     return get_json(DEPARTURES_URL + stop_id + "?key=" + secrets.TRAFIKLAB_API_KEY)
 
 
-# Gets the next five journeys from one stop to another.
+# Requests five journeys between two selected stops.
 def fetch_journeys(from_id, to_id):
-    key = getattr(secrets, "RESROBOT_API_KEY", "")  # "" if the key is missing
-    if not key:
-        raise RuntimeError("add RESROBOT_API_KEY to secrets.py")
-    return get_json(JOURNEYS_URL + "&originId=" + from_id + "&destId=" + to_id + "&accessId=" + key)
+    return get_json(JOURNEYS_URL + "&originId=" + from_id + "&destId=" + to_id + "&accessId=" + secrets.RESROBOT_API_KEY)

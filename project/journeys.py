@@ -8,24 +8,32 @@ def short_name(name):
     return name.split(" (")[0]
 
 
-# Returns at most 5 journeys. A journey is made of "legs": one leg per
-# bus/train/boat ride, plus walks between them.
+# Processes up to five journeys returned by ResRobot.
+# Each journey consists of one or more legs.
 def parse_journeys(data):
     journeys = []
     for trip in data.get("Trip", [])[:5]:
         legs = trip["LegList"]["Leg"]
         if isinstance(legs, dict):  # a journey with a single leg is not in a list
             legs = [legs]
-        # Keep only the rides ("JNY"), not walks ("WALK") or transfers ("TRSF").
-        rides = [leg for leg in legs if leg.get("type") == "JNY"]
+
+        # Keep only public transport rides, excluding walks and transfers.
+        rides = []
+        for leg in legs:
+            if leg.get("type") == "JNY":
+                rides.append(leg)
+
         if not rides:
             continue
 
         # Every ride after the first one starts at a stop where you change.
-        # Show the time the next ride leaves and the name of that stop.
+        # Show the departure time and stop name for each transfer.
         changes = []
+
         for leg in rides[1:]:
-            changes.append(leg["Origin"]["time"][:5] + " " + short_name(leg["Origin"]["name"]))
+            departure_time = leg["Origin"]["time"][:5]
+            stop_name = short_name(leg["Origin"]["name"])
+            changes.append(departure_time + " " + stop_name)
 
         journeys.append({
             "depart": rides[0]["Origin"]["time"][:5],      # "14:05:00" -> "14:05"

@@ -1,13 +1,13 @@
 # Turns a Trafiklab departures response into simple rows for the table.
 
-
-# Returns a short status text for one departure.
+# Determines the status of a departure based on realtime data.
 def get_status(departure):
-    delay = departure.get("delay") or 0  # delay in seconds (negative = early)
+    delay = departure.get("delay") or 0  # delay in seconds 
+
     if departure.get("canceled"):
         return "Inställd"
     if not departure.get("is_realtime"):
-        return "Enligt tidtabell"  # no live position, only the timetable
+        return "Enligt tidtabell"  
     if delay >= 60:
         return str(delay // 60) + " min sen"
     if delay <= -60:
@@ -22,8 +22,8 @@ def parse_departures(data):
     for departure in data.get("departures", []):
         route = departure.get("route") or {}
 
-        # Use the realtime departure time if there is one,
-        # otherwise the time from the timetable.
+        # Use realtime departure time when available and not canceled.
+        # Otherwise, use the scheduled departure time.
         departure_time = departure.get("scheduled") or ""
         if departure.get("is_realtime") and not departure.get("canceled"):
             departure_time = departure.get("realtime") or departure_time
@@ -42,8 +42,15 @@ def parse_departures(data):
     return departures
 
 
-# Keeps only departures of one transport type: "ALL", "BUS", "TRAIN" or "BOAT".
+# Filters departures by transport type. "ALL" disables filtering.
 def filter_departures(departures, transport_mode):
     if transport_mode == "ALL":
         return departures
-    return [d for d in departures if d["transport_mode"] == transport_mode]
+    
+    filtered_departures = []
+
+    for departure in departures:
+        if departure["transport_mode"] == transport_mode:
+            filtered_departures.append(departure)
+
+    return filtered_departures
