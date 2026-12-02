@@ -32,11 +32,9 @@ def create_keyboard(parent, text_box):
     return keyboard
 
 
-# Searches for stops without distinguishing between uppercase and lowercase.
 # Prioritizes names that start with the search text.
 def search_stops(stops, text):
     text = text.lower()
-    #text = text.replace("Å", "å").replace("Ä", "ä").replace("Ö", "ö")
 
     first_matches = []
     other_matches = []
